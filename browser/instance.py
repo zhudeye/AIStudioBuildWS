@@ -1,19 +1,26 @@
 import os
+import signal
 from playwright.sync_api import TimeoutError, Error as PlaywrightError
 from utils.logger import setup_logging
 from utils.cookie_manager import CookieManager
 from browser.navigation import handle_successful_navigation
+from browser.cookie_validator import CookieValidator
 from camoufox.sync_api import Camoufox
 from utils.paths import logs_dir
 from utils.common import parse_headless_mode, ensure_dir
 from utils.url_helper import extract_url_path
 
 
-def run_browser_instance(config):
+def run_browser_instance(config, shutdown_event=None):
     """
     根据最终合并的配置，启动并管理一个单独的 Camoufox 浏览器实例。
-    使用CookieManager统一管理cookie加载，避免重复的扫描逻辑。
+    使用CookieManager统一管理Cookie加载，避免重复的扫描逻辑。
     """
+    # 重置信号处理器，确保子进程能响应 SIGTERM
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    # 忽略 SIGINT (Ctrl+C)，让主进程统一处理
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
     cookie_source = config.get('cookie_source')
     if not cookie_source:
         # 使用默认logger进行错误报告
@@ -31,33 +38,33 @@ def run_browser_instance(config):
     proxy = config.get('proxy')
     headless_setting = config.get('headless', 'virtual')
 
-    # 使用CookieManager加载cookie
+    # 使用CookieManager加载Cookie
     cookie_manager = CookieManager(logger)
     all_cookies = []
 
     try:
-        # 直接使用CookieSource对象加载cookie
+        # 直接使用CookieSource对象加载Cookie
         cookies = cookie_manager.load_cookies(cookie_source)
         all_cookies.extend(cookies)
 
     except Exception as e:
-        logger.error(f"从cookie来源加载时出错: {e}")
+        logger.error(f"从Cookie来源加载时出错: {e}")
         return
 
-    # 3. 检查是否有任何cookie可用
+    # 3. 检查是否有任何Cookie可用
     if not all_cookies:
-        logger.error("错误: 没有可用的cookie（既没有有效的JSON文件，也没有环境变量）")
+        logger.error("错误: 没有可用的Cookie（既没有有效的JSON文件，也没有环境变量）")
         return
 
     cookies = all_cookies
 
     headless_mode = parse_headless_mode(headless_setting)
     launch_options = {"headless": headless_mode}
+    # launch_options["block_images"] = True  # 禁用图片加载
+    
     if proxy:
         logger.info(f"使用代理: {proxy} 访问")
         launch_options["proxy"] = {"server": proxy, "bypass": "localhost, 127.0.0.1"}
-    # 无需禁用图片加载, 因为图片很少, 禁用还可能导致风控增加
-    # launch_options["block_images"] = True
     
     screenshot_dir = logs_dir()
     ensure_dir(screenshot_dir)
@@ -67,16 +74,19 @@ def run_browser_instance(config):
             context = browser.new_context()
             context.add_cookies(cookies)
             page = context.new_page()
-            
+
+            # 创建Cookie验证器
+            cookie_validator = CookieValidator(page, context, logger)
+
             # ####################################################################
             # ############ 增强的 page.goto() 错误处理和日志记录 ###############
             # ####################################################################
             
             response = None
             try:
-                logger.info(f"正在导航到: {expected_url} (超时设置为 120 秒)")
+                logger.info(f"正在导航到: {expected_url} (超时设置为 90 秒)")
                 # page.goto() 会返回一个 response 对象，我们可以用它来获取状态码等信息
-                response = page.goto(expected_url, wait_until='domcontentloaded', timeout=120000)
+                response = page.goto(expected_url, wait_until='domcontentloaded', timeout=90000)
                 
                 # 检查HTTP响应状态码
                 if response:
@@ -151,28 +161,27 @@ def run_browser_instance(config):
             final_path = extract_url_path(final_url)
 
             if expected_path and expected_path in final_path:
-                logger.info(f"URL验证通过。预期路径: {expected_path}, 最终URL: {final_url}")
+                logger.info(f"URL验证通过。预期路径: {expected_path}")
 
-                # --- NEW ROBUST STRATEGY: Wait for the loading spinner to disappear ---
-                # This is the key to solving the race condition. The error message or
-                # content will only appear AFTER the initial loading is done.
+                # --- 新的健壮策略：等待加载指示器消失 ---
+                # 这是解决竞态条件的关键。错误消息或内容只在初始加载完成后才会出现。
                 spinner_locator = page.locator('mat-spinner')
                 try:
                     logger.info("正在等待加载指示器 (spinner) 消失... (最长等待30秒)")
-                    # We wait for the spinner to be 'hidden' or not present in the DOM.
+                    # 我们等待spinner变为'隐藏'状态或从DOM中消失。
                     spinner_locator.wait_for(state='hidden', timeout=30000)
                     logger.info("加载指示器已消失。页面已完成异步加载。")
                 except TimeoutError:
                     logger.error("页面加载指示器在30秒内未消失。页面可能已卡住。")
                     page.screenshot(path=os.path.join(screenshot_dir, f"FAIL_spinner_stuck_{diagnostic_tag}.png"))
-                    return # Exit if the page is stuck loading
+                    return # 如果页面加载卡住则退出
 
-                # --- NOW, we can safely check for the error message ---
-                # We use the most specific text possible to avoid false positives.
+                # --- 现在我们可以安全地检查错误消息 ---
+                # 我们使用最具体的文本以避免误判。
                 auth_error_text = "authentication error"
                 auth_error_locator = page.get_by_text(auth_error_text, exact=False)
 
-                # We only need a very short timeout here because the page should be stable.
+                # 这里我们只需要很短的超时时间，因为页面应该是稳定的。
                 if auth_error_locator.is_visible(timeout=2000):
                     logger.error(f"检测到认证失败的错误横幅: '{auth_error_text}'. Cookie已过期或无效。")
                     screenshot_path = os.path.join(screenshot_dir, f"FAIL_auth_error_banner_{diagnostic_tag}.png")
@@ -182,9 +191,9 @@ def run_browser_instance(config):
                     # with open(html_path, 'w', encoding='utf-8') as f:
                     #     f.write(page.content())
                     # logger.info(f"已保存包含错误信息的页面HTML: {html_path}")
-                    return # Definitive failure, so we exit.
+                    return # 明确的失败，因此我们退出。
 
-                # --- If no error, proceed to final confirmation (as a fallback) ---
+                # --- 如果没有错误，进行最终确认（作为后备方案） ---
                 logger.info("未检测到认证错误横幅。进行最终确认。")
                 login_button_cn = page.get_by_role('button', name='登录')
                 login_button_en = page.get_by_role('button', name='Login')
@@ -194,9 +203,13 @@ def run_browser_instance(config):
                     page.screenshot(path=os.path.join(screenshot_dir, f"FAIL_login_button_visible_{diagnostic_tag}.png"))
                     return
 
-                # --- If all checks pass, we assume success ---
+                # --- 如果所有检查都通过，我们假设成功 ---
                 logger.info("所有验证通过，确认已成功登录。")
-                handle_successful_navigation(page, logger, diagnostic_tag)
+
+                # 创建Cookie验证器（验证将在主线程中执行，避免线程问题）
+                logger.info("Cookie验证器已创建，将定期验证Cookie有效性")
+
+                handle_successful_navigation(page, logger, diagnostic_tag, shutdown_event, cookie_validator)
             elif "accounts.google.com/v3/signin/accountchooser" in final_url:
                 logger.warning("检测到Google账户选择页面。登录失败或Cookie已过期。")
                 page.screenshot(path=os.path.join(screenshot_dir, f"FAIL_chooser_click_failed_{diagnostic_tag}.png"))
@@ -211,6 +224,12 @@ def run_browser_instance(config):
 
     except KeyboardInterrupt:
         logger.info(f"用户中断，正在关闭...")
+    except SystemExit as e:
+        # 捕获Cookie验证失败时的系统退出
+        if e.code == 1:
+            logger.error("Cookie验证失败，关闭进程实例")
+        else:
+            logger.info(f"实例正常退出，退出码: {e.code}")
     except Exception as e:
         # 这是一个最终的捕获，用于捕获所有未预料到的错误
         logger.exception(f"运行 Camoufox 实例时发生未预料的严重错误: {e}")
