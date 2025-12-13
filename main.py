@@ -378,7 +378,10 @@ def run_server_mode():
 
     # 启动 Flask 服务器
     try:
-        flask_app.run(host='0.0.0.0', port=7860, debug=False)
+        # Render a PORT environment variable, which is used here.
+        # Fallback to 7860 if the PORT environment variable is not set.
+        port = int(os.getenv("PORT", 7860))
+        flask_app.run(host='0.0.0.0', port=port, debug=False)
     except KeyboardInterrupt:
         server_logger.info("服务器正在关闭...")
 
